@@ -1,0 +1,24 @@
+{
+  "title": "Stormwarden Companion",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to Stormwarden",
+        "description": "Use the same MQTT broker as Stormwarden. The integration will read its inventory from `{topic}`.",
+        "data": {"prefix": "MQTT topic prefix", "name": "Display name"}
+      },
+      "confirm": {
+        "title": "Add Stormwarden",
+        "description": "Found {states} supported state topics and {events} supported event topics at `{prefix}`."
+      }
+    },
+    "error": {
+      "no_supported_topics": "The prefix answered, but its inventory contains no compatible telemetry.",
+      "mqtt_required": "Configure and connect the Home Assistant MQTT integration first.",
+      "invalid_prefix": "Use a literal Stormwarden prefix without wildcards, empty segments, or a leading $.",
+      "inventory_timeout": "No retained inventory arrived. Check the prefix, Stormwarden MQTT publishing, and broker read permissions.",
+      "invalid_inventory": "This topic did not contain a supported Stormwarden version 1 inventory."
+    },
+    "abort": {"already_configured": "This Stormwarden prefix is already configured."}
+  }
+}
