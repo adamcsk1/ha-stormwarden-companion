@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -48,13 +49,19 @@ async def test_real_broker(
     ):
         assert await hass.config_entries.async_setup(mqtt_entry.entry_id)
     await hass.async_block_till_done()
+    diagnostics = json.loads(
+        Path(__file__).with_name("diagnostics_v1.json").read_text()
+    )
+    for payload in diagnostics.values():
+        payload["observed_at"] = dt_util.utcnow().isoformat()
     inventory = {
         "version": 1,
-        "state_topics": ["state/network"],
+        "state_topics": ["state/network", *diagnostics],
         "event_topics": ["events/incidents"],
     }
     for topic, data in (
         ("inventory", inventory),
+        *diagnostics.items(),
         ("availability", {"version": 1, "state": "offline"}),
         (
             "state/network",
@@ -84,9 +91,9 @@ async def test_real_broker(
         "sensor", DOMAIN, f"{entry.entry_id}/state/network/availability_24h_pct"
     )
 
-    async def expect(state):
+    async def expect(state, target=entity_id):
         async with asyncio.timeout(5):
-            while hass.states.get(entity_id).state != state:
+            while hass.states.get(target).state != state:
                 await asyncio.sleep(0.02)
 
     await expect("unavailable")
@@ -98,6 +105,20 @@ async def test_real_broker(
         retain=True,
     )
     await expect("99.5")
+    sensors = {}
+    for topic, key, expected in (
+        ("state/diagnostics/tcp", "confirmed_attempts", 0),
+        ("state/plugins/north/wan", "tx_mbps", 1.5),
+        ("state/probes/dns/public-tcp", "duration_ms", 42),
+    ):
+        sensor = er.async_get(hass).async_get_entity_id(
+            "sensor", DOMAIN, f"{entry.entry_id}/{topic}/{key}"
+        )
+        sensors[topic] = sensor
+        async with asyncio.timeout(5):
+            while hass.states.get(sensor).state in ("unknown", "unavailable"):
+                await asyncio.sleep(0.02)
+        assert float(hass.states.get(sensor).state) == expected
     # Mosquitto closes the original TCP connection when a second client takes
     # its ID. Change retained state during that gap to verify resubscription.
     lost = asyncio.Event()
@@ -109,25 +130,34 @@ async def test_real_broker(
             lost.set()
 
     unsubscribe = async_track_state_change_event(hass, entity_id, observe_loss)
+    tcp = "state/diagnostics/tcp"
+    retained = {
+        tcp: {**diagnostics[tcp], "observed_at": "2000-01-01T00:00:00Z"},
+        "state/network": {
+            "version": 1,
+            "availability_24h_pct": 98,
+            "window_computed_at": dt_util.utcnow().isoformat(),
+        },
+    }
     try:
         await hass.async_add_executor_job(
-            lambda: publish.single(
-                f"{prefix}/state/network",
-                json.dumps(
-                    {
-                        "version": 1,
-                        "availability_24h_pct": 98,
-                        "window_computed_at": dt_util.utcnow().isoformat(),
-                    }
-                ),
-                qos=1,
-                retain=True,
+            lambda: publish.multiple(
+                [
+                    (f"{prefix}/{name}", json.dumps(value), 1, True)
+                    for name, value in retained.items()
+                ],
                 hostname="127.0.0.1",
                 client_id=client_id,
             )
         )
         await asyncio.wait_for(lost.wait(), 5)
         await expect("98")
+        await expect("1.5", sensors["state/plugins/north/wan"])
+        await expect("unavailable", sensors[tcp])
+        await mqtt.async_publish(
+            hass, f"{prefix}/{tcp}", json.dumps(diagnostics[tcp]), qos=1, retain=True
+        )
+        await expect("0", sensors[tcp])
     finally:
         unsubscribe()
 
@@ -176,6 +206,6 @@ async def test_real_broker(
     await expect("98")
     assert hass.states.get(event_id).state == previous
     assert await hass.config_entries.async_unload(entry.entry_id)
-    for topic in ("inventory", "availability", "state/network"):
+    for topic in ("inventory", "availability", "state/network", *diagnostics):
         await mqtt.async_publish(hass, f"{prefix}/{topic}", "", qos=1, retain=True)
     assert await hass.config_entries.async_unload(mqtt_entry.entry_id)

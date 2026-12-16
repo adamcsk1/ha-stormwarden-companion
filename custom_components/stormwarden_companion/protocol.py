@@ -15,6 +15,7 @@ STATE_GROUPS = {
     "state/network",
     "state/incidents",
     "state/baseline",
+    "state/diagnostics/tcp",
     "state/delivery",
     "state/integrations/smtp",
     "state/integrations/storage",
@@ -34,7 +35,7 @@ def topic_group(topic):
         return topic
     if re.fullmatch(r"state/probes/dns/[^/]+", topic):
         return "dns"
-    if match := re.fullmatch(r"state/plugins/[^/]+/(radio|sim|recovery)", topic):
+    if match := re.fullmatch(r"state/plugins/[^/]+/(radio|sim|recovery|wan)", topic):
         return "plugin/" + match[1]
     if topic == "events/incidents":
         return "incidents"
@@ -49,7 +50,7 @@ def timestamp(value):
         return None
     try:
         at = dt_util.parse_datetime(value)
-    except (ValueError, OverflowError):
+    except ValueError, OverflowError:
         return None
     return at if at and at.tzinfo else None
 
@@ -70,7 +71,7 @@ def message(payload):
         if isinstance(payload, str) and len(payload.encode()) > MAX_PAYLOAD_BYTES:
             return {}
         value = json.loads(payload)
-    except (ValueError, TypeError, RecursionError):
+    except ValueError, TypeError, RecursionError:
         return {}
     if (
         not isinstance(value, dict)

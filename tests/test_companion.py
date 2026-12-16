@@ -1,6 +1,7 @@
 import asyncio
 import json
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 import pytest
@@ -264,6 +265,150 @@ async def test_native_entities_and_lifecycle(hass, broker):
     assert await hass.config_entries.async_unload(entry.entry_id)
     assert not any(broker.listeners.values())
     assert not broker.connections
+
+
+async def test_diagnostics_upgrade_and_downgrade(hass, broker):
+    data = json.loads(Path(__file__).with_name("diagnostics_v1.json").read_text())
+    entry = MockConfigEntry(
+        domain=DOMAIN, title="West", data={"prefix": PREFIX, **CATALOG}
+    )
+    entry.add_to_hass(hass)
+    broker.publish(PREFIX + "/availability", {"version": 1, "state": "online"})
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    registry = er.async_get(hass)
+
+    def eid(topic, key, platform="sensor"):
+        return registry.async_get_entity_id(
+            platform, DOMAIN, f"{entry.entry_id}/{topic}/{key}"
+        )
+
+    previous = eid("state/incidents", "active")
+    for topic, payload in data.items():
+        payload["observed_at"] = dt_util.utcnow().isoformat()
+        broker.publish(PREFIX + "/" + topic, payload)
+    broker.publish(PREFIX + "/inventory", {**CATALOG, "state_topics": [*STATES, *data]})
+    await hass.async_block_till_done()
+    tcp = "state/diagnostics/tcp"
+    wan = "state/plugins/north/wan"
+    confirmed = eid(tcp, "confirmed_attempts")
+    assert hass.states.get(confirmed).state == "0"
+    assert hass.states.get(confirmed).attributes["state_class"] == "measurement"
+    rx = hass.states.get(eid(wan, "rx_mbps"))
+    assert float(rx.state) == 0
+    assert rx.attributes["unit_of_measurement"] == "Mbit/s"
+    dns = "state/probes/dns/public-tcp"
+    assert hass.states.get(eid(dns, "success", "binary_sensor")).state == "on"
+    assert hass.states.get(eid(dns, "duration_ms")).state == "42"
+    for duration, expected in ((-17, "unknown"), (0, "0")):
+        broker.publish(PREFIX + "/" + dns, {**data[dns], "duration_ms": duration})
+        assert hass.states.get(eid(dns, "duration_ms")).state == expected
+        assert hass.states.get(eid(dns, "success", "binary_sensor")).state == "on"
+    for fields, expected in (
+        ({"evidence_eligible": 0}, "unknown"),
+        ({"confirmed_attempts": True}, "unknown"),
+        ({"confirmed_attempts": 3}, "unknown"),
+        ({"attempts": 7}, "unknown"),
+        ({"state": "stale"}, "unavailable"),
+        ({"state": "expired"}, "unknown"),
+    ):
+        broker.publish(PREFIX + "/" + tcp, {**data[tcp], **fields})
+        assert hass.states.get(confirmed).state == expected
+    for fields in (
+        {"rx_mbps": -1},
+        {"interval_s": 0},
+        {"interval_s": 0.1},
+        {"interval_s": 300, "freshness_s": 60},
+        {"interval_s": 601},
+        {"interval_s": True},
+        {"measurement_point": "unknown"},
+    ):
+        broker.publish(PREFIX + "/" + wan, {**data[wan], **fields})
+        assert hass.states.get(rx.entity_id).state == "unknown"
+    for interval, lifetime in ((1, 60), (60, 60), (600, 600)):
+        broker.publish(
+            PREFIX + "/" + wan,
+            {**data[wan], "interval_s": interval, "freshness_s": lifetime},
+        )
+        assert hass.states.get(rx.entity_id).state == "0"
+    broker.publish(PREFIX + "/" + tcp, {**data[tcp], "suspected_only_attempts": 2})
+    assert hass.states.get(eid(tcp, "suspected_only_attempts")).state == "unknown"
+    broker.publish(PREFIX + "/inventory", CATALOG)
+    await hass.async_block_till_done()
+    assert registry.async_get(confirmed) is None
+    assert registry.async_get(rx.entity_id) is None
+    assert eid("state/incidents", "active") == previous
+
+
+async def test_diagnostic_expiry_uses_observation_time(hass, broker):
+    data = json.loads(Path(__file__).with_name("diagnostics_v1.json").read_text())
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        title="West",
+        data={"prefix": PREFIX, **CATALOG, "state_topics": list(data)},
+    )
+    entry.add_to_hass(hass)
+    broker.publish(PREFIX + "/availability", {"version": 1, "state": "online"})
+    for topic, payload in data.items():
+        broker.publish(
+            PREFIX + "/" + topic, {**payload, "observed_at": "2000-01-01T00:00:00Z"}
+        )
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()
+    now = dt_util.utcnow()
+    for topic, key, lifetime in (
+        ("state/diagnostics/tcp", "confirmed_attempts", 45),
+        ("state/probes/dns/public-tcp", "success", 45),
+        ("state/plugins/north/wan", "rx_mbps", 60),
+        ("state/plugins/north/wan", "rx_mbps", 600),
+    ):
+        entity_id = er.async_get(hass).async_get_entity_id(
+            "binary_sensor" if key == "success" else "sensor",
+            DOMAIN,
+            f"{entry.entry_id}/{topic}/{key}",
+        )
+        assert hass.states.get(entity_id).state == "unavailable"
+        payload = {
+            **data[topic],
+            "observed_at": (now - timedelta(seconds=15)).isoformat(),
+        }
+        if topic.endswith("/wan"):
+            payload["freshness_s"] = lifetime
+        with (
+            patch.object(dt_util, "utcnow", return_value=now),
+            patch.object(hass.loop, "call_later") as schedule,
+        ):
+            broker.publish(PREFIX + "/" + topic, payload)
+        assert hass.states.get(entity_id).state in ("0", "on")
+        for call in schedule.call_args_list:
+            delay, expire = call.args
+            assert delay == lifetime - 15
+            expire()
+        assert hass.states.get(entity_id).state == "unavailable"
+        for invalid in (None, "bad", (now + timedelta(days=1)).isoformat()):
+            broker.publish(PREFIX + "/" + topic, {**payload, "observed_at": invalid})
+            assert hass.states.get(entity_id).state == "unavailable"
+        if topic.endswith("/wan"):
+            broker.publish(PREFIX + "/" + topic, {**payload, "freshness_s": 3600})
+            assert hass.states.get(entity_id).state == "unavailable"
+    dns = "state/probes/dns/public-tcp"
+    first, replacement = [Mock(), Mock()], [Mock(), Mock()]
+    with patch.object(hass.loop, "call_later", side_effect=[*first, *replacement]):
+        for age in (10, 0):
+            broker.publish(
+                PREFIX + "/" + dns,
+                {
+                    **data[dns],
+                    "observed_at": (now - timedelta(seconds=age)).isoformat(),
+                },
+            )
+    for timer in first:
+        timer.cancel.assert_called_once_with()
+    for timer in replacement:
+        timer.cancel.assert_not_called()
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    for timer in replacement:
+        timer.cancel.assert_called_once_with()
 
 
 async def test_registry_follows_valid_inventory(hass, broker):
