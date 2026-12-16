@@ -92,23 +92,42 @@ class Reading(CompanionEntity):
             self.valid, self.value = False, None
         super().connection_changed()
 
+    def _schedule_expiry(self, at, lifetime):
+        if at is None:
+            return False
+        age = (dt_util.utcnow() - at).total_seconds()
+        if not 0 <= age < lifetime:
+            return False
+        self.window_timer = self.hass.loop.call_later(
+            lifetime - age, self.expire_window
+        )
+        return True
+
     @callback
     def receive(self, msg):
         payload = message(msg.payload)
         state = payload.get("state")
+        if self.window_timer:
+            self.window_timer.cancel()
+            self.window_timer = None
+        wan = self.topic.startswith("state/plugins/") and self.topic.endswith("/wan")
+        fast = self.topic in ("state/diagnostics/tcp", "state/probes/dns/public-tcp")
         if self.key == "availability_24h_pct":
             # Stormwarden refreshes its rolling window once a minute.
-            if self.window_timer:
-                self.window_timer.cancel()
-                self.window_timer = None
             at = timestamp(payload.get("window_computed_at"))
-            age = (dt_util.utcnow() - at).total_seconds() if at else None
-            if age is not None and 0 <= age < 120:
+            if self._schedule_expiry(at, 120):
                 state = "observed"
-                self.window_timer = self.hass.loop.call_later(
-                    120 - age, self.expire_window
-                )
             elif at or self.key in payload:
+                state = "stale"
+        elif (fast or wan) and state == "observed":
+            lifetime = payload.get("freshness_s", 600) if wan else 45
+            if (
+                type(lifetime) is not int
+                or (wan and lifetime not in (60, 600))
+                or not self._schedule_expiry(
+                    timestamp(payload.get("observed_at")), lifetime
+                )
+            ):
                 state = "stale"
         elif self.key in ("last_switch.outcome", "last_attempt.outcome"):
             record = payload.get(self.key.split(".")[0])
@@ -123,14 +142,55 @@ class Reading(CompanionEntity):
             if self.kind == "problem" and value is not None:
                 value = value > 0
         elif self.kind == "number":
-            if type(value) not in (int, float) or not -1e308 < value < 1e308:
+            if (
+                type(value) not in (int, float)
+                or not -1e308 < value < 1e308
+                or (self.topic == "state/probes/dns/public-tcp" and value < 0)
+            ):
                 value = None
         elif self.kind == "bool":
             value = value if type(value) is bool else None
         else:
             value = value if isinstance(value, str) and len(value) <= 255 else None
+        if self.topic == "state/diagnostics/tcp":
+            attempts = payload.get("attempts")
+            coverage = payload.get("evidence_eligible")
+            if (
+                state != "observed"
+                or type(attempts) is not int
+                or not 1 <= attempts <= 6
+                or type(value) is not int
+                or not 0 <= value <= attempts
+                or (
+                    self.key == "suspected_only_attempts"
+                    and not (
+                        type(coverage) is int and 0 <= coverage <= attempts - value
+                    )
+                )
+                or (
+                    self.key == "confirmed_attempts"
+                    and not (
+                        type(coverage) is int
+                        and 0 < coverage <= attempts
+                        and value <= coverage
+                    )
+                )
+            ):
+                value = None
+        elif wan:
+            interval = payload.get("interval_s")
+            if (
+                state != "observed"
+                or type(interval) not in (int, float)
+                or not 1 <= interval <= lifetime
+                or payload.get("measurement_point")
+                not in ("modem", "uplink", "gateway")
+                or (self.kind == "number" and (value is None or value < 0))
+            ):
+                value = None
         if (
             not valid
+            or (fast and state != "observed")
             or state == "expired"
             or payload.get("probe_control")
             in ("internal_error", "cancellation_timeout")

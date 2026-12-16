@@ -5,7 +5,7 @@ from homeassistant.components.sensor import (
     SensorEntity,
     SensorStateClass,
 )
-from homeassistant.const import EntityCategory
+from homeassistant.const import EntityCategory, UnitOfDataRate
 
 from .entity import Reading
 from .protocol import topic_group
@@ -17,6 +17,18 @@ FIELDS = {
         ("availability_24h_pct", "24-hour availability", "%"),
     ],
     "state/incidents": [("active", "Active incidents", "count")],
+    "state/diagnostics/tcp": [
+        ("attempts", "TCP attempts", "count"),
+        ("evidence_eligible", "TCP attempts with socket evidence", "count"),
+        ("confirmed_attempts", "TCP attempts with confirmed retries", "count"),
+        ("suspected_only_attempts", "TCP attempts with suspected retries", "count"),
+    ],
+    "plugin/wan": [
+        ("rx_mbps", "WAN receive rate", UnitOfDataRate.MEGABITS_PER_SECOND),
+        ("tx_mbps", "WAN send rate", UnitOfDataRate.MEGABITS_PER_SECOND),
+        ("interval_s", "WAN measurement interval", "s"),
+        ("measurement_point", "WAN measurement point", None),
+    ],
     "state/baseline": [
         ("tcp_median_ms", "TCP median", "ms"),
         ("tcp_p95_ms", "TCP P95", "ms"),
@@ -49,8 +61,10 @@ class StormwardenSensor(Reading, SensorEntity):
             self._attr_state_class = SensorStateClass.TOTAL_INCREASING
         elif unit:
             self._attr_state_class = SensorStateClass.MEASUREMENT
-        if unit == "ms":
+        if unit in ("ms", "s"):
             self._attr_device_class = SensorDeviceClass.DURATION
+        if unit == UnitOfDataRate.MEGABITS_PER_SECOND:
+            self._attr_device_class = SensorDeviceClass.DATA_RATE
         if unit == "dBm":
             self._attr_device_class = SensorDeviceClass.SIGNAL_STRENGTH
         if topic.startswith(("state/integrations/", "state/delivery")):

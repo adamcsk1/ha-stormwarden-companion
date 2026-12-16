@@ -50,6 +50,18 @@ entities:
 
 These examples use the default installation name. If your entity IDs differ, select them from the device's entity list. Home Assistant history starts when Recorder first records the entity. Earlier Stormwarden measurements are not imported.
 
+## Optional diagnostics in 0.2.0
+
+The companion discovers these sensors from the retained v1 inventory. Existing installations and entity IDs carry over. Older publishers still work.
+
+- **TCP attempts**, **attempts with socket evidence**, and **confirmed** and **suspected retries** describe the latest routine batch. These counts are gauges, not lifetime totals. No socket coverage means the confirmed count is unknown. A local retry does not identify where loss occurred.
+- **WAN receive and send rates** use Mbit/s on the selected plugin device. The averaging interval must be at least one second and no longer than the reading's lifetime. An invalid interval makes the rate unknown. A measured zero is valid.
+- **DNS public-tcp** reachability and latency appear only for scheduled measurements. A negative latency is unknown and does not override the reachability result. Burst results and individual connections stay local to Stormwarden.
+
+These readings expire independently of **Publisher connection**. TCP batches and public TCP DNS become unavailable 45 seconds after observation. WAN rates expire after 60 seconds for managed modem status reads or 600 seconds for other sources. Reconnecting to MQTT does not refresh old measurements. If fresh readings appear unavailable, check that Stormwarden and Home Assistant agree on the time.
+
+These readings do not add active incidents or events. Removing a topic from a valid inventory removes its entities.
+
 ## Alerts and troubleshooting
 
 **Which entity should trigger an incident alert?** Trigger on **Active problem** changing from `off` to `on`. For individual transitions, use the incident event entity instead. An event received after reconnect can describe an incident that has already closed; check `observed_at` for the original time.
